@@ -1,0 +1,261 @@
+name: Extract firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_link:
+        description: 'Link of OxygenOS/ColorOS OTA package'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  main:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Environment
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y aria2
+
+      - name: Download payload-dumper-go
+        run: |
+          for i in 1 2 3; do
+            if gh release download --repo ssut/payload-dumper-go --pattern '*linux_amd64.tar.gz' -O payload-dumper-go.tar.gz --clobber; then
+              tar -xzf payload-dumper-go.tar.gz payload-dumper-go
+              rm -f payload-dumper-go.tar.gz
+              chmod +x payload-dumper-go
+              exit 0
+            fi
+            echo "下載 payload-dumper-go 失敗，第 $i 次重試中..."
+            sleep 5
+          done
+          exit 1
+
+      - name: Download OTA package
+        run: |
+          OTA_URL="${{ github.event.inputs.ota_link }}"
+          USER_AGENT="Dalvik/2.1.0 (Linux; U; Android 15; CPH2585 Build/AQ3A.241114.001)"
+          MAX_RETRIES=3
+          RETRY_DELAY=5
+
+          for ((attempt=1; attempt<=MAX_RETRIES; attempt++)); do
+            echo "=== 開始下載 OTA 檔案 (第 $attempt / $MAX_RETRIES 次嘗試) ==="
+
+            if aria2c -x 16 -s 16 \
+              --continue=true \
+              --max-tries=3 \
+              --retry-wait=5 \
+              --summary-interval=10 \
+              --user-agent="$USER_AGENT" \
+              -o ota.zip "$OTA_URL"; then
+
+              OTA_SIZE=$(du -h ota.zip | cut -f1)
+              echo "OTA 下載完成！檔案大小: $OTA_SIZE"
+              echo "OTA_SIZE=$OTA_SIZE" >> "$GITHUB_ENV"
+              exit 0
+            fi
+
+            echo "警告：aria2c 下載異常中斷。"
+            if [ "$attempt" -lt "$MAX_RETRIES" ]; then
+              echo "清除殘留檔案並等待 ${RETRY_DELAY} 秒後重試..."
+              rm -f ota.zip ota.zip.aria2
+              sleep "$RETRY_DELAY"
+            fi
+          done
+
+          echo "錯誤：已達最大重試次數 ($MAX_RETRIES 次)，OTA 下載失敗。"
+          exit 1
+
+      - name: Extract metadata
+        run: |
+          unzip -p ota.zip META-INF/com/android/metadata > metadata
+
+          get_meta() {
+            grep -E "^$1=" metadata | head -n 1 | cut -d'=' -f2- | tr -d '\r' || true
+          }
+
+          ANDROID_VERSION=$(get_meta "android_version")
+          SDK_LEVEL=$(get_meta "post-sdk-level")
+          DISPLAY_OS_VERSION=$(get_meta "display_os_version")
+          OS_VERSION=$(get_meta "os_version")
+
+          PRODUCT_NAME=$(get_meta "product_name")
+          PRE_DEVICE=$(get_meta "pre-device")
+          PROJECT_NUMBERS=$(get_meta "oplus_project_numbers")
+
+          OTA_VERSION=$(get_meta "ota_version")
+          POST_BUILD=$(get_meta "post-build")
+          BUILD_TYPE=$(get_meta "build_type")
+          SECURITY_PATCH=$(get_meta "security_patch")
+
+          VERSION_NAME=$(get_meta "version_name")
+          [ -z "$VERSION_NAME" ] && VERSION_NAME="${OTA_VERSION:-unknown}"
+          NV_ID=$(get_meta "oplus_hex_nv_id")
+          OTA_TYPE=$(get_meta "ota-type")
+          POST_TIMESTAMP=$(get_meta "post-timestamp")
+
+          # 判斷 CN (ColorOS) 或 國際版 (OxygenOS)
+          if [[ "$VERSION_NAME" == *"(CN"* ]] || [ "$NV_ID" = "97" ]; then
+            OS_BRAND="ColorOS"
+          else
+            OS_BRAND="OxygenOS"
+          fi
+
+          if [ -n "$ANDROID_VERSION" ] && [ -n "$SDK_LEVEL" ]; then
+            ANDROID_INFO="Android $ANDROID_VERSION (API $SDK_LEVEL)"
+          elif [ -n "$ANDROID_VERSION" ]; then
+            ANDROID_INFO="Android $ANDROID_VERSION"
+          else
+            ANDROID_INFO="N/A"
+          fi
+
+          if [ -n "$DISPLAY_OS_VERSION" ] && [ -n "$OS_VERSION" ]; then
+            OS_INFO="$DISPLAY_OS_VERSION ($OS_VERSION)"
+          else
+            OS_INFO="${DISPLAY_OS_VERSION:-${OS_VERSION:-N/A}}"
+          fi
+
+          if [ -n "$PRODUCT_NAME" ] && [ -n "$PRE_DEVICE" ] && [ "$PRODUCT_NAME" != "$PRE_DEVICE" ]; then
+            DEVICE_INFO="$PRODUCT_NAME ($PRE_DEVICE)"
+          else
+            DEVICE_INFO="${PRODUCT_NAME:-${PRE_DEVICE:-N/A}}"
+          fi
+
+          if [[ "$POST_TIMESTAMP" =~ ^[0-9]+$ ]]; then
+            BUILD_DATE=$(date -u -d "@$POST_TIMESTAMP" "+%Y-%m-%d %H:%M:%S UTC")
+          else
+            BUILD_DATE="N/A"
+          fi
+
+          {
+            echo "OS_BRAND=$OS_BRAND"
+            echo "OS_INFO=$OS_INFO"
+            echo "ANDROID_INFO=$ANDROID_INFO"
+            echo "DEVICE_INFO=$DEVICE_INFO"
+            echo "PROJECT_NUMBERS=$PROJECT_NUMBERS"
+            echo "OTA_VERSION=$OTA_VERSION"
+            echo "POST_BUILD=$POST_BUILD"
+            echo "BUILD_TYPE=$BUILD_TYPE"
+            echo "SECURITY_PATCH=$SECURITY_PATCH"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "NV_ID=$NV_ID"
+            echo "OTA_TYPE=$OTA_TYPE"
+            echo "BUILD_DATE=$BUILD_DATE"
+          } >> "$GITHUB_ENV"
+
+      - name: Extract firmware
+        run: |
+          PARTITIONS="abl,aop,aop_config,bluetooth,boot,cpucp,devcfg,dsp,dtbo,engineering_cdt,featenabler,hyp,imagefv,init_boot,keymaster,modem,oplus_sec,oplusstanvbk,qupfw,recovery,shrm,splash,tz,uefi,uefisecapp,vbmeta,vbmeta_system,vbmeta_vendor,vendor_boot,xbl,xbl_config,xbl_ramdump"
+
+          echo "=== 開始解包韌體分區 ==="
+          ./payload-dumper-go -m -o firmware -p "$PARTITIONS" ota.zip
+
+          # 立即刪除 ota.zip 釋放 Runner 磁碟空間
+          rm -f ota.zip
+
+          echo "=== 已解包的分區列表與大小 ==="
+          ls -lh firmware/*.img
+
+          if [ -f firmware/boot.img ]; then
+            cp firmware/boot.img "$GITHUB_WORKSPACE/"
+            sha256sum boot.img > boot.img.sha256
+          fi
+
+          if [ -f firmware/init_boot.img ]; then
+            cp firmware/init_boot.img "$GITHUB_WORKSPACE/"
+            sha256sum init_boot.img > init_boot.img.sha256
+          fi
+
+          wget --tries=3 --waitretry=5 -O firmware/install_images.bat https://gist.githubusercontent.com/inferno0230/128507cea45202db46176b616492bf77/raw/install_images.bat
+          wget --tries=3 --waitretry=5 -O firmware/install_images.sh https://gist.githubusercontent.com/inferno0230/c688d146827e7ae4fa854b8c6816b106/raw/install.sh
+
+          pushd firmware
+          zip -r "$GITHUB_WORKSPACE/fastboot_firmware.zip" .
+          popd
+
+          rm -rf firmware
+
+      - name: Action Summary & Release Notes
+        run: |
+          # 1. 寫入完整的 GitHub Actions Summary
+          {
+            echo "### OTA Metadata & Firmware Info"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Device** | \`${DEVICE_INFO:-N/A}\` |"
+            echo "| **NV ID / Project** | \`${NV_ID:-N/A}\` / \`${PROJECT_NUMBERS:-N/A}\` |"
+            echo "| **Android Version** | \`${ANDROID_INFO:-N/A}\` |"
+            echo "| **${OS_BRAND:-OS} Version** | \`${OS_INFO:-N/A}\` |"
+            echo "| **Version Name** | \`${VERSION_NAME:-N/A}\` |"
+            echo "| **OTA Version** | \`${OTA_VERSION:-N/A}\` |"
+            echo "| **OTA Type / Build** | \`${OTA_TYPE:-N/A}\` / \`${BUILD_TYPE:-N/A}\` |"
+            echo "| **Build Date** | \`${BUILD_DATE:-N/A}\` |"
+            echo "| **Security Patch** | \`${SECURITY_PATCH:-N/A}\` |"
+            echo "| **Post Build** | \`${POST_BUILD:-N/A}\` |"
+            echo ""
+            echo "<details>"
+            echo "<summary>Raw META-INF/com/android/metadata</summary>"
+            echo ""
+            echo '```ini'
+            cat metadata
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 2. 產生摺疊式 Release Notes
+          JOB_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          {
+            echo "\`${DEVICE_INFO:-N/A}\`"
+            echo "\`${VERSION_NAME:-N/A}\`"
+            echo "\`${POST_BUILD:-N/A}\`"
+            echo ""
+            echo "<details>"
+            echo "<summary>Details</summary>"
+            echo ""
+            echo '```text'
+            echo "PRODUCT_NAME: ${DEVICE_INFO:-N/A}"
+            echo "VERSION_NAME: ${VERSION_NAME:-N/A}"
+            echo "OTA_VERSION:  ${OTA_VERSION:-N/A}"
+            echo "PATCH_LEVEL:  ${SECURITY_PATCH:-N/A}"
+            echo "BUILD_ID:     ${POST_BUILD:-N/A}"
+            echo "BUILD_DATE:   ${BUILD_DATE:-N/A}"
+            echo '```'
+            echo ""
+            echo "[Action Job]($JOB_URL)"
+            echo ""
+            echo "</details>"
+          } > release_notes.md
+
+      - name: Creating release
+        run: |
+          if [ -n "${NV_ID:-}" ]; then
+            RELEASE_TAG="${VERSION_NAME}-NV${NV_ID}"
+          else
+            RELEASE_TAG="${VERSION_NAME}"
+          fi
+
+          ASSETS=(fastboot_firmware.zip metadata)
+          [ -f boot.img ] && ASSETS+=(boot.img boot.img.sha256)
+          [ -f init_boot.img ] && ASSETS+=(init_boot.img init_boot.img.sha256)
+
+          echo "清理舊的 Release（若存在）: $RELEASE_TAG"
+          gh release delete "$RELEASE_TAG" --cleanup-tag -y || true
+
+          echo "建立 Release: $RELEASE_TAG"
+          echo "上傳檔案: ${ASSETS[*]}"
+
+          gh release create "$RELEASE_TAG" \
+            --title "$VERSION_NAME" \
+            --latest=true \
+            --notes-file release_notes.md \
+            "${ASSETS[@]}"
